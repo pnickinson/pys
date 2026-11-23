@@ -17,7 +17,7 @@ import sys
 import time
 import warnings
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 
 warnings.filterwarnings("ignore", message=".*LibreSSL.*")
 warnings.filterwarnings("ignore", message=".*NotOpenSSLWarning.*")
@@ -291,6 +291,39 @@ def process_mailchimp(campaigns):
     }
 
 
+def _pct_change(cur, prev):
+    if not prev:
+        return None
+    return round((cur - prev) / prev * 100)
+
+
+def add_fb_insights(fb, fb_insights):
+    """Daily Page insights -> fb["daily"] rows (d=date, v=views, u=unique viewers, p=page visits,
+    e=post engagements, f=new followers). The dashboard's period picker filters these."""
+    ins = fb_insights or {}
+    def series(metric):
+        out = {}
+        for v in ins.get(metric, []):
+            # end_time marks the END of the day measured (midnight Pacific), so shift back one day
+            day = (datetime.strptime(v["end_time"][:10], "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+            out[day] = v.get("value", 0) or 0
+        return out
+    views, viewers = series("page_media_view"), series("page_total_media_view_unique")
+    visits, eng    = series("page_views_total"), series("page_post_engagements")
+    follows        = series("page_daily_follows_unique")
+    fb["daily"] = [{"d": day, "v": views[day], "u": viewers.get(day, 0), "p": visits.get(day, 0),
+                    "e": eng.get(day, 0), "f": follows.get(day, 0)} for day in sorted(views)]
+    return fb
+
+
+def add_ig_daily(ig, ig_daily):
+    """Daily account insights -> ig["daily"] rows (v=views, r=reach, ae=accounts engaged, pv=profile visits)."""
+    ig["daily"] = [{"d": day, "v": row.get("views", 0), "r": row.get("reach", 0),
+                    "ae": row.get("accounts_engaged", 0), "pv": row.get("profile_views", 0)}
+                   for day, row in sorted((ig_daily or {}).items())]
+    return ig
+
+
 # ── HTML generation ───────────────────────────────────────────────────────────
 
 def generate_html(fb, ig, mc, logo_uri, generated, failed=None):
@@ -401,6 +434,7 @@ body {{ font-family: 'Muli', sans-serif; background: var(--bg); color: var(--dar
   background: var(--card-bg); border-radius: var(--radius);
   box-shadow: var(--shadow); padding: 20px 24px;
 }}
+.chart-card h3 .sub {{ font-weight: 400; color: var(--gray); font-size: 12px; }}
 .chart-card h3 {{
   font-size: 14px; font-weight: 700; color: var(--dark);
   text-transform: uppercase; letter-spacing: .4px; margin-bottom: 16px;
@@ -481,6 +515,14 @@ body {{ font-family: 'Muli', sans-serif; background: var(--bg); color: var(--dar
   .container {{ padding: 16px 12px 40px; }}
   .scorecards {{ grid-template-columns: 1fr 1fr; }}
 }}
+/* Period picker */
+.window-picker {{ display: flex; align-items: center; gap: 6px; margin-bottom: 24px; flex-wrap: wrap; }}
+.picker-label {{ font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .4px; color: var(--gray); margin-right: 4px; }}
+.win-btn {{ background: #fff; border: 1px solid #d4dce6; border-radius: 6px; padding: 6px 14px; font-family: inherit;
+  font-size: 13px; font-weight: 700; color: var(--gray); cursor: pointer; transition: all .15s; }}
+.win-btn:hover {{ border-color: var(--primary-blue); color: var(--primary-blue); }}
+.win-btn.active {{ background: var(--primary-blue); border-color: var(--primary-blue); color: #fff; }}
+.picker-note {{ font-size: 11px; color: var(--gray); margin: -14px 0 24px; }}
 </style>
 </head>
 <body>
@@ -498,6 +540,16 @@ body {{ font-family: 'Muli', sans-serif; background: var(--bg); color: var(--dar
 <div class="container">
 
   <!-- Scorecards -->
+  <div class="window-picker">
+    <span class="picker-label">Period:</span>
+    <button class="win-btn active" data-days="30">30 Days</button>
+    <button class="win-btn" data-days="60">60 Days</button>
+    <button class="win-btn" data-days="90">90 Days</button>
+    <button class="win-btn" data-days="180">6 Months</button>
+    <button class="win-btn" data-days="ytd">YTD</button>
+    <button class="win-btn" data-days="365">365 Days</button>
+  </div>
+  <div class="picker-note">The period applies to the scorecards, follower growth, views, reach and engagement charts. Top posts and the monthly post charts show recent posts only.</div>
   <div class="scorecards" id="scorecards"></div>
 
   <!-- Facebook -->
@@ -507,12 +559,21 @@ body {{ font-family: 'Muli', sans-serif; background: var(--bg); color: var(--dar
   </div>
 
   <div class="chart-row">
-    <div class="chart-card"><h3>Follower Growth <span style="font-weight:400;color:var(--gray);font-size:12px">(weekly · 90 days)</span></h3><canvas id="fbFansChart"></canvas></div>
+    <div class="chart-card"><h3>Follower Growth <span class="sub">(weekly)</span></h3><canvas id="fbFansChart"></canvas></div>
     <div class="chart-card"><h3>Monthly Reach</h3><canvas id="fbReachChart"></canvas></div>
   </div>
   <div class="chart-row">
     <div class="chart-card"><h3>Post Engagements by Month</h3><canvas id="fbEngChart"></canvas></div>
     <div class="chart-card"><h3>Posts by Type</h3><canvas id="fbTypeChart"></canvas></div>
+  </div>
+
+  <div class="chart-row">
+    <div class="chart-card"><h3>Views <span class="sub">(daily)</span></h3><canvas id="fbViewsChart"></canvas></div>
+    <div class="chart-card"><h3>Unique Viewers <span class="sub">(daily)</span></h3><canvas id="fbViewersChart"></canvas></div>
+  </div>
+  <div class="chart-row">
+    <div class="chart-card"><h3>Page Visits &amp; Engagements <span class="sub">(weekly)</span></h3><canvas id="fbVisitsChart"></canvas></div>
+    <div class="chart-card"><h3>New Followers <span class="sub">(weekly)</span></h3><canvas id="fbNewFolChart"></canvas></div>
   </div>
 
   <div class="section-header fb" style="margin-top:28px;margin-bottom:14px;">
@@ -527,12 +588,21 @@ body {{ font-family: 'Muli', sans-serif; background: var(--bg); color: var(--dar
   </div>
 
   <div class="chart-row">
-    <div class="chart-card"><h3>Follower Growth <span style="font-weight:400;color:var(--gray);font-size:12px">(weekly · 90 days)</span></h3><canvas id="igFolChart"></canvas></div>
+    <div class="chart-card"><h3>Follower Growth <span class="sub">(weekly)</span></h3><canvas id="igFolChart"></canvas></div>
     <div class="chart-card"><h3>Monthly Reach</h3><canvas id="igReachChart"></canvas></div>
   </div>
   <div class="chart-row">
     <div class="chart-card"><h3>Monthly Interactions</h3><canvas id="igIntChart"></canvas></div>
     <div class="chart-card"><h3>Posts per Month</h3><canvas id="igPostChart"></canvas></div>
+  </div>
+
+  <div class="chart-row">
+    <div class="chart-card"><h3>Views <span class="sub">(daily)</span></h3><canvas id="igViewsChart"></canvas></div>
+    <div class="chart-card"><h3>Reach <span class="sub">(daily)</span></h3><canvas id="igReachDailyChart"></canvas></div>
+  </div>
+  <div class="chart-row">
+    <div class="chart-card"><h3>Accounts Engaged <span class="sub">(weekly)</span></h3><canvas id="igEngagedChart"></canvas></div>
+    <div class="chart-card"><h3>Profile Visits <span class="sub">(weekly)</span></h3><canvas id="igVisitsChart"></canvas></div>
   </div>
 
   <div class="section-header ig" style="margin-top:28px;margin-bottom:14px;">
@@ -604,7 +674,8 @@ const ORANGE   = '#F59E0B';
 const GRAY     = '#C0C0C0';
 
 function lineChart(id, labels, datasets, opts) {{
-  new Chart(document.getElementById(id), {{
+  const old = Chart.getChart(id); if (old) old.destroy();
+  return new Chart(document.getElementById(id), {{
     type: 'line',
     data: {{ labels, datasets }},
     options: {{
@@ -619,7 +690,8 @@ function lineChart(id, labels, datasets, opts) {{
 }}
 
 function barChart(id, labels, datasets, stacked) {{
-  new Chart(document.getElementById(id), {{
+  const old = Chart.getChart(id); if (old) old.destroy();
+  return new Chart(document.getElementById(id), {{
     type: 'bar',
     data: {{ labels, datasets }},
     options: {{
@@ -645,9 +717,47 @@ function barDs(label, data, color) {{
   return {{ label, data, backgroundColor: color, borderRadius: 4 }};
 }}
 
+// ── Period picker ────────────────────────────────────────────────
+let PERIOD = '30';
+
+function isoDay(dt) {{
+  return dt.getFullYear() + '-' + String(dt.getMonth() + 1).padStart(2, '0') + '-' + String(dt.getDate()).padStart(2, '0');
+}}
+
+// start = first day of the selected period; prev = first day of the equal-length period before it
+function windowBounds() {{
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const days = PERIOD === 'ytd'
+    ? Math.max(1, Math.round((today - new Date(today.getFullYear(), 0, 1)) / 864e5))
+    : parseInt(PERIOD);
+  const start = new Date(today); start.setDate(start.getDate() - days);
+  const prev  = new Date(start); prev.setDate(prev.getDate() - days);
+  return {{ days, start: isoDay(start), prev: isoDay(prev) }};
+}}
+
+function inWindow(rows) {{ const b = windowBounds(); return rows.filter(r => r.d >= b.start); }}
+
+function dayLabel(iso) {{
+  const dt = new Date(iso + 'T00:00:00');
+  return dt.toLocaleDateString('en-US', windowBounds().days > 180
+    ? {{ month: 'short', day: 'numeric', year: '2-digit' }} : {{ month: 'short', day: 'numeric' }});
+}}
+
+// Sum rows into 7-day buckets: returns {{ labels, <field>: [...] }} for each requested field
+function weeklyBuckets(rows, fields) {{
+  const out = {{ labels: [] }};
+  fields.forEach(f => out[f] = []);
+  for (let i = 0; i < rows.length; i += 7) {{
+    const chunk = rows.slice(i, i + 7);
+    out.labels.push(dayLabel(chunk[0].d));
+    fields.forEach(f => out[f].push(chunk.reduce((a, r) => a + (r[f] || 0), 0)));
+  }}
+  return out;
+}}
+
+// Follower snapshots: keep the selected period, then sample weekly
 function weeklySlice(labels, values) {{
-  const cutoff = new Date();
-  cutoff.setDate(cutoff.getDate() - 90);
+  const cutoff = new Date(windowBounds().start + 'T00:00:00');
   const lbl = [], val = [];
   for (let i = 0; i < labels.length; i++) {{
     if (new Date(labels[i]) >= cutoff) {{ lbl.push(labels[i]); val.push(values[i]); }}
@@ -663,19 +773,38 @@ function weeklySlice(labels, values) {{
 function renderScorecards() {{
   const fb = DATA.fb, ig = DATA.ig;
   const mc = DATA.mc || {{}};
+  const B = windowBounds();
+
+  // Total of one field over the selected period, and % change vs. the period before it
+  function stat(rows, f) {{
+    const cur  = rows.filter(r => r.d >= B.start);
+    const prev = rows.filter(r => r.d >= B.prev && r.d < B.start);
+    const sum  = a => a.reduce((t, r) => t + (r[f] || 0), 0);
+    const p = sum(prev);
+    return {{
+      value:  cur.length ? fmt(sum(cur)) : '—',
+      change: (prev.length >= B.days * 0.9 && p > 0) ? Math.round((sum(cur) - p) / p * 100) : null,
+    }};
+  }}
+  const fbd = fb.daily || [], igd = ig.daily || [];
   const cards = [
-    {{ tag:'fb', value: fmt(fb.followers),                                 label:'Facebook Followers' }},
-    {{ tag:'fb', value: fb.latest_eng != null ? fmt(fb.latest_eng) : '—', label:'FB Engagements (Last Month)' }},
-    {{ tag:'ig', value: fmt(ig.followers),                                 label:'Instagram Followers' }},
-    {{ tag:'ig', value: ig.latest_reach ? fmt(ig.latest_reach) : '—',     label:'IG Reach (Recent Month)' }},
-    {{ tag:'mc', value: mc.avg_open  ? mc.avg_open  + '%' : '—',          label:'Avg Email Open Rate' }},
-    {{ tag:'mc', value: mc.avg_click ? mc.avg_click + '%' : '—',          label:'Avg Email Click Rate' }},
+    {{ tag:'fb', value: fmt(fb.followers), label:'Facebook Followers' }},
+    {{ tag:'fb', ...stat(fbd, 'v'), label:'FB Views' }},
+    {{ tag:'fb', ...stat(fbd, 'p'), label:'FB Page Visits' }},
+    {{ tag:'fb', ...stat(fbd, 'e'), label:'FB Engagements' }},
+    {{ tag:'ig', value: fmt(ig.followers), label:'Instagram Followers' }},
+    {{ tag:'ig', ...stat(igd, 'v'),  label:'IG Views' }},
+    {{ tag:'ig', ...stat(igd, 'r'),  label:'IG Reach (sum of daily)' }},
+    {{ tag:'ig', ...stat(igd, 'pv'), label:'IG Profile Visits' }},
+    {{ tag:'mc', value: mc.avg_open  ? mc.avg_open  + '%' : '—', label:'Avg Email Open Rate' }},
+    {{ tag:'mc', value: mc.avg_click ? mc.avg_click + '%' : '—', label:'Avg Email Click Rate' }},
   ];
   document.getElementById('scorecards').innerHTML = cards.map(c => `
     <div class="scorecard">
       <div class="platform-tag tag-${{c.tag}}">${{c.tag === 'fb' ? 'Facebook' : c.tag === 'ig' ? 'Instagram' : 'Email'}}</div>
       <div class="value">${{c.value}}</div>
       <div class="label">${{c.label}}</div>
+      ${{c.change != null ? `<div class="label" style="color:${{c.change >= 0 ? '#2e9e44' : '#d9432b'}}">${{c.change >= 0 ? '▲' : '▼'}} ${{Math.abs(c.change)}}% vs prior period</div>` : ''}}
     </div>
   `).join('');
 }}
@@ -684,15 +813,17 @@ function noDataCard(canvasId, msg) {{
   const canvas = document.getElementById(canvasId);
   if (!canvas) return;
   canvas.style.display = 'none';
+  const prior = canvas.parentNode.querySelector('.no-data'); if (prior) prior.remove();
   const note = document.createElement('div');
+  note.className = 'no-data';
   note.style.cssText = 'color:#aaa;font-size:13px;text-align:center;padding:32px 16px;line-height:1.6;';
   note.innerHTML = msg;
   canvas.parentNode.appendChild(note);
 }}
 
-function renderFBCharts() {{
-  const fb = DATA.fb;
-
+function renderFollowerCharts() {{
+  const fb = DATA.fb, ig = DATA.ig;
+  {{ const c = document.getElementById('fbFansChart'); c.style.display = ''; const n = c.parentNode.querySelector('.no-data'); if (n) n.remove(); }}
   if (fb.fan_data && fb.fan_data.length) {{
     const fbFol = weeklySlice(fb.fan_labels, fb.fan_data);
     lineChart('fbFansChart', fbFol.labels,
@@ -700,7 +831,9 @@ function renderFBCharts() {{
       {{ suggestedMin: fbFol.values.length ? Math.min(...fbFol.values) * 0.98 : 0 }}
     );
     if (fbFol.labels.length <= 2) {{
+      const stale = document.getElementById('fbFansChart').parentNode.querySelector('.chart-note'); if (stale) stale.remove();
       const note = document.createElement('p');
+      note.className = 'chart-note';
       note.style.cssText = 'font-size:11px;color:#aaa;margin-top:8px;text-align:center;';
       note.textContent = 'Run fetch.py daily to build trend history';
       document.getElementById('fbFansChart').parentNode.appendChild(note);
@@ -708,6 +841,35 @@ function renderFBCharts() {{
   }} else {{
     noDataCard('fbFansChart', 'No follower history yet.<br>Run fetch.py daily to build this chart.');
   }}
+
+  {{ const c = document.getElementById('igFolChart'); c.style.display = ''; const n = c.parentNode.querySelector('.no-data'); if (n) n.remove(); }}
+  if (ig.fol_counts && ig.fol_counts.length) {{
+    const igFol = weeklySlice(ig.fol_labels, ig.fol_counts);
+    lineChart('igFolChart', igFol.labels,
+      [ds('Followers', igFol.values, IG_PINK, IG_PINK + '18')],
+      {{ suggestedMin: igFol.values.length ? Math.min(...igFol.values) * 0.98 : 0 }}
+    );
+    if (igFol.labels.length <= 2) {{
+      const stale = document.getElementById('igFolChart').parentNode.querySelector('.chart-note'); if (stale) stale.remove();
+      const note = document.createElement('p');
+      note.className = 'chart-note';
+      note.style.cssText = 'font-size:11px;color:#aaa;margin-top:8px;text-align:center;';
+      note.textContent = 'Run fetch.py daily to build trend history';
+      document.getElementById('igFolChart').parentNode.appendChild(note);
+    }}
+  }} else if (ig.new_fol_counts && ig.new_fol_counts.length) {{
+    const igNewFol = weeklySlice(ig.new_fol_labels, ig.new_fol_counts);
+    lineChart('igFolChart', igNewFol.labels,
+      [ds('New Followers', igNewFol.values, IG_PINK, IG_PINK + '18')]
+    );
+  }} else {{
+    noDataCard('igFolChart', 'No follower history yet.<br>Run fetch.py daily to build this chart.');
+  }}
+
+}}
+
+function renderFBCharts() {{
+  const fb = DATA.fb;
 
   if (fb.eng_labels && fb.eng_labels.length) {{
     document.getElementById('fbReachChart').closest('.chart-card').querySelector('h3').textContent = 'Engagement Breakdown';
@@ -747,29 +909,52 @@ function renderFBCharts() {{
   }}
 }}
 
+// ── Views / reach insights (follow the period picker) ───────────────
+function dailyLine(id, rows, field, name, color) {{
+  if (!rows.length) {{ noDataCard(id, 'No data for this period yet'); return; }}
+  const c = lineChart(id, rows.map(r => dayLabel(r.d)), [ds(name, rows.map(r => r[field] || 0), color, color + '18')]);
+  if (rows.length > 60) c.data.datasets[0].pointRadius = 0, c.update();
+}}
+
+function renderInsightCharts() {{
+  const fbd = inWindow(DATA.fb.daily || []), igd = inWindow(DATA.ig.daily || []);
+  const reset = id => {{ const c = document.getElementById(id); c.style.display = ''; const n = c.parentNode.querySelector('.no-data'); if (n) n.remove(); }};
+  ['fbViewsChart','fbViewersChart','fbVisitsChart','fbNewFolChart','igViewsChart','igReachDailyChart','igEngagedChart','igVisitsChart'].forEach(reset);
+
+  dailyLine('fbViewsChart',   fbd, 'v', 'Views',          FB_BLUE);
+  dailyLine('fbViewersChart', fbd, 'u', 'Unique viewers', PRIMARY);
+  if (fbd.length) {{
+    const w = weeklyBuckets(fbd, ['p', 'e', 'f']);
+    barChart('fbVisitsChart', w.labels, [barDs('Page visits', w.p, FB_BLUE), barDs('Post engagements', w.e, ORANGE)]);
+    barChart('fbNewFolChart', w.labels, [barDs('New followers', w.f, ACCENT)]);
+  }} else {{
+    noDataCard('fbVisitsChart', 'No data for this period yet');
+    noDataCard('fbNewFolChart', 'No data for this period yet');
+  }}
+
+  dailyLine('igViewsChart',      igd, 'v', 'Views', IG_PINK);
+  dailyLine('igReachDailyChart', igd, 'r', 'Reach', IG_PINK);
+  if (igd.length) {{
+    const w = weeklyBuckets(igd, ['ae', 'pv']);
+    barChart('igEngagedChart', w.labels, [barDs('Accounts engaged', w.ae, ORANGE)]);
+    barChart('igVisitsChart',  w.labels, [barDs('Profile visits',   w.pv, PRIMARY)]);
+  }} else {{
+    noDataCard('igEngagedChart', 'No data for this period yet');
+    noDataCard('igVisitsChart',  'No data for this period yet');
+  }}
+}}
+
+// ── Period picker wiring ─────────────────────────────────────────
+function setPeriod(key) {{
+  PERIOD = key;
+  document.querySelectorAll('.win-btn').forEach(b => b.classList.toggle('active', b.dataset.days === key));
+  renderScorecards();
+  renderFollowerCharts();
+  renderInsightCharts();
+}}
+
 function renderIGCharts() {{
   const ig = DATA.ig;
-
-  if (ig.fol_counts && ig.fol_counts.length) {{
-    const igFol = weeklySlice(ig.fol_labels, ig.fol_counts);
-    lineChart('igFolChart', igFol.labels,
-      [ds('Followers', igFol.values, IG_PINK, IG_PINK + '18')],
-      {{ suggestedMin: igFol.values.length ? Math.min(...igFol.values) * 0.98 : 0 }}
-    );
-    if (igFol.labels.length <= 2) {{
-      const note = document.createElement('p');
-      note.style.cssText = 'font-size:11px;color:#aaa;margin-top:8px;text-align:center;';
-      note.textContent = 'Run fetch.py daily to build trend history';
-      document.getElementById('igFolChart').parentNode.appendChild(note);
-    }}
-  }} else if (ig.new_fol_counts && ig.new_fol_counts.length) {{
-    const igNewFol = weeklySlice(ig.new_fol_labels, ig.new_fol_counts);
-    lineChart('igFolChart', igNewFol.labels,
-      [ds('New Followers', igNewFol.values, IG_PINK, IG_PINK + '18')]
-    );
-  }} else {{
-    noDataCard('igFolChart', 'No follower history yet.<br>Run fetch.py daily to build this chart.');
-  }}
 
   if (ig.reach_vals && ig.reach_vals.length) {{
     barChart('igReachChart', ig.reach_labels,
@@ -895,10 +1080,11 @@ function renderMCCharts() {{
     <tbody>${{rows}}</tbody>`;
 }}
 
-renderScorecards();
 renderFBCharts();
 renderIGCharts();
 renderMCCharts();
+document.querySelectorAll('.win-btn').forEach(b => b.addEventListener('click', () => setPeriod(b.dataset.days)));
+setPeriod('30');
 const fbTopPosts = DATA.fb.top_posts || [];
 document.getElementById('fbPosts').innerHTML = fbTopPosts.length
   ? fbTopPosts.map(fbPostCard).join('')
@@ -976,11 +1162,15 @@ def main():
     ig_follower_hist = read_json("ig_follower_history.json")
     ig_insights      = read_json("ig_insights.json")
     ig_media         = read_json("ig_media.json")
+    fb_insights      = read_json("fb_insights.json")
+    ig_daily         = read_json("ig_daily.json")
     mc_campaigns     = read_json("mailchimp_campaigns.json")
 
     print("Processing...")
     fb = process_fb(fb_page, fb_fan_history, fb_posts)
     ig = process_ig(ig_account, ig_follower_hist, ig_insights, ig_media)
+    add_fb_insights(fb, fb_insights)
+    add_ig_daily(ig, ig_daily)
     mc = process_mailchimp(mc_campaigns)
 
     print("Fetching IG thumbnails...")

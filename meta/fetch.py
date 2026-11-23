@@ -56,13 +56,20 @@ def _get(url, params=None):
 def get(path, params, token):
     params = dict(params)
     params["access_token"] = token
-    r = _get(f"{BASE}/{path}", params=params)
-    data = r.json()
-    if "error" in data:
-        msg = data["error"].get("message", "unknown error")
+    # Retry errors Meta flags as temporary ("unexpected error, please retry later").
+    for attempt in range(RETRIES):
+        data = _get(f"{BASE}/{path}", params=params).json()
+        if "error" not in data:
+            return data
+        err = data["error"]
+        msg = err.get("message", "unknown error")
+        transient = err.get("is_transient") or err.get("code") in (1, 2)
+        if transient and attempt < RETRIES - 1:
+            print(f"  Temporary API error [{path}] (attempt {attempt + 1}/{RETRIES}), retrying: {msg}")
+            time.sleep(10 * (attempt + 1))
+            continue
         print(f"  API error [{path}]: {msg}")
         return None
-    return data
 
 
 def get_paged(path, params, token, limit=50):
@@ -125,6 +132,45 @@ def fetch_fb_page(token):
     return page
 
 
+def fetch_fb_insights(token):
+    """Daily Page insights for the last ~2 years (views, viewers, visits, engagement, new follows).
+
+    Meta allows ~93 days per request, so this pulls 90-day chunks. Two years lets the
+    dashboard compare any period (up to 365 days) with the one before it.
+    """
+    print("Facebook: page insights")
+    metrics = ("page_media_view", "page_total_media_view_unique", "page_views_total",
+               "page_post_engagements", "page_daily_follows_unique")
+    now = datetime.now(timezone.utc)
+    # Start from the last saved data so a failed request keeps yesterday's numbers
+    # instead of blanking a chart. Fresh values overwrite the old ones below.
+    result = {m: {} for m in metrics}
+    try:
+        with open(os.path.join(DATA_DIR, "fb_insights.json")) as f:
+            for m, rows in json.load(f).items():
+                if m in result:
+                    result[m] = {r["end_time"]: r["value"] for r in rows}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    oldest = (now - timedelta(days=720)).strftime("%Y-%m-%d")
+    for chunk in range(8):                      # 8 x 90 days
+        end   = now - timedelta(days=90 * chunk)
+        start = end - timedelta(days=90)
+        for metric in metrics:
+            data = get(f"{PAGE_ID}/insights", {
+                "metric": metric, "period": "day",
+                "since": int(start.timestamp()), "until": int(end.timestamp()),
+            }, token)
+            rows = (data or {}).get("data", [])
+            for v in (rows[0].get("values", []) if rows else []):
+                result[metric][v["end_time"]] = v.get("value", 0) or 0
+        time.sleep(0.1)
+    if not any(result.values()):
+        return None
+    return {m: [{"end_time": k, "value": v} for k, v in sorted(vals.items()) if k[:10] >= oldest]
+            for m, vals in result.items()}
+
+
 def fetch_fb_posts(token):
     print("Facebook: posts")
     fields = (
@@ -183,7 +229,48 @@ def fetch_ig_insights(token):
         "until": int(until.timestamp()),
     }, token)
     result["follower_history"] = followers
+
     return result
+
+
+def fetch_ig_daily(token, days=365):
+    """Daily Instagram views / reach / engaged accounts / profile visits.
+
+    Meta only reports `views` as a total for a time window (not a daily series), so this
+    asks for one day at a time and accumulates the results in ig_daily.json. The first run
+    backfills `days` days (a few minutes); later runs only fetch new days plus the last 3
+    (recent days can still be adjusted by Meta).
+    """
+    print("Instagram: daily insights")
+    path = os.path.join(DATA_DIR, "ig_daily.json")
+    daily = {}
+    if os.path.exists(path):
+        with open(path) as f:
+            daily = json.load(f)
+
+    today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    wanted = [(today - timedelta(days=i)) for i in range(1, days + 1)]   # skip today (partial)
+    recent = {d.strftime("%Y-%m-%d") for d in wanted[:3]}
+    todo = [d for d in wanted if d.strftime("%Y-%m-%d") not in daily or d.strftime("%Y-%m-%d") in recent]
+    print(f"  Fetching {len(todo)} day(s)...")
+
+    fetched = 0
+    for d in todo:
+        data = get(f"{IG_ACCOUNT_ID}/insights", {
+            "metric": "views,reach,accounts_engaged,profile_views",
+            "period": "day", "metric_type": "total_value",
+            "since": int(d.timestamp()),
+            "until": int((d + timedelta(days=1)).timestamp()),
+        }, token)
+        if data and data.get("data"):
+            daily[d.strftime("%Y-%m-%d")] = {
+                row["name"]: row.get("total_value", {}).get("value", 0) or 0
+                for row in data["data"]}
+            fetched += 1
+        time.sleep(0.1)
+    if not daily or (todo and fetched == 0):
+        return None
+    return daily
 
 
 def fetch_ig_media(token):
@@ -279,13 +366,17 @@ def main():
     fb_posts = fetch_fb_posts(token); save("fb_posts.json", fb_posts)
     if fb_page  is None: failed.append("Facebook page info")
     if fb_posts is None: failed.append("Facebook posts")
+    fb_insights = fetch_fb_insights(token); save("fb_insights.json", fb_insights)
+    if fb_insights is None: failed.append("Facebook insights")
 
     ig_account  = fetch_ig_account(token);  save("ig_account.json",  ig_account)
     ig_insights = fetch_ig_insights(token); save("ig_insights.json", ig_insights)
     ig_media    = fetch_ig_media(token);    save("ig_media.json",    ig_media)
+    ig_daily    = fetch_ig_daily(token);    save("ig_daily.json",    ig_daily)
     if ig_account  is None: failed.append("Instagram account info")
     if ig_insights is None: failed.append("Instagram insights")
     if ig_media    is None: failed.append("Instagram media")
+    if ig_daily    is None: failed.append("Instagram daily insights")
 
     # Mailchimp
     mc_campaigns = fetch_mailchimp(); save("mailchimp_campaigns.json", mc_campaigns)

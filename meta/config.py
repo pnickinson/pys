@@ -9,7 +9,7 @@ PAGE_ID       = "577747999226096"
 IG_ACCOUNT_ID = "17841410721551227"
 APP_ID        = "2200232384053922"
 
-API_VERSION = "v22.0"
+API_VERSION = "v26.0"
 
 TOKEN_FILE  = os.path.join(SCRIPT_DIR, "page_token.txt")
 DATA_DIR    = os.path.join(SCRIPT_DIR, "data")
