@@ -9,6 +9,7 @@ Usage:
 
 import json
 import os
+import re
 import sys
 import time
 import warnings
@@ -39,11 +40,16 @@ TIMEOUT = 30
 RETRIES = 3
 
 
-def _get(url, params=None):
-    """requests.get with timeout and retries on network errors."""
+def _get(url, token, params=None):
+    """requests.get with timeout and retries on network errors.
+
+    The token goes in a header, never the URL: network errors print the full URL,
+    which would put the token in logs and failure emails.
+    """
+    headers = {"Authorization": f"Bearer {token}"}
     for attempt in range(RETRIES):
         try:
-            return requests.get(url, params=params, timeout=TIMEOUT)
+            return requests.get(url, params=params, headers=headers, timeout=TIMEOUT)
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
             if attempt < RETRIES - 1:
                 wait = 5 * (attempt + 1)
@@ -53,14 +59,22 @@ def _get(url, params=None):
                 raise
 
 
+def _strip_token(data):
+    """Remove the token Meta adds to its next/previous page links."""
+    paging = data.get("paging")
+    if isinstance(paging, dict):
+        for key in ("next", "previous"):
+            if isinstance(paging.get(key), str):
+                paging[key] = re.sub(r"(?<=[?&])access_token=[^&]*&?", "", paging[key])
+    return data
+
+
 def get(path, params, token):
-    params = dict(params)
-    params["access_token"] = token
     # Retry errors Meta flags as temporary ("unexpected error, please retry later").
     for attempt in range(RETRIES):
-        data = _get(f"{BASE}/{path}", params=params).json()
+        data = _get(f"{BASE}/{path}", token, params=params).json()
         if "error" not in data:
-            return data
+            return _strip_token(data)
         err = data["error"]
         msg = err.get("message", "unknown error")
         transient = err.get("is_transient") or err.get("code") in (1, 2)
@@ -79,8 +93,8 @@ def get_paged(path, params, token, limit=50):
         return None
     results.extend(data.get("data", []))
     while "paging" in data and "next" in data.get("paging", {}) and len(results) < limit:
-        r = _get(data["paging"]["next"])
-        data = r.json()
+        r = _get(data["paging"]["next"], token)
+        data = _strip_token(r.json())
         if "error" in data:
             break
         results.extend(data.get("data", []))
